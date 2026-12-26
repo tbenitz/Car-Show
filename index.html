@@ -173,8 +173,40 @@ p,small{color:#a2a9b3;font-size:12px;line-height:1.54}
  </div>
 </aside>
 <div id="toast" role="status"></div>
-<div id="loading"><div><div class="logo"></div><div class="loader"></div><span id="message">Preparing the exhibition</span><button class="secondary" id="retry" hidden>Retry with WebGL 2</button></div></div>
+<div id="loading" role="status"><div>
+<div class="logo">REVISION</div><div class="loader"></div>
+<span id="message">Starting the exhibition</span>
+<noscript>JavaScript is disabled. Allow JavaScript for this site to run the 3D show.</noscript>
+<a class="secondary" style="padding:10px 18px;text-decoration:none" id="retry" href="?safe=1&amp;v=2">Start in compatibility mode</a>
+</div></div>
+<script>
+// This guard stays independent so that even a parse failure has a visible diagnosis.
+(function(){
+ var loading=document.getElementById('loading'),message=document.getElementById('message');
+ var retry=document.getElementById('retry');
+ var safe=new URLSearchParams(location.search).get('safe')==='1';
+ if(safe){retry.href='?renderer=gl&v=2';retry.textContent='Start standard WebGL'}
+ function problem(reason){
+  if(loading.classList.contains('done')||loading.dataset.error)return;
+  loading.dataset.error='1';
+  message.textContent=message.textContent+' · '+String(reason).slice(0,280);
+  retry.hidden=false;
+ }
+ window.addEventListener('error',function(e){
+  if(e.filename&&e.filename!==location.href)return;
+  problem(e.message+' (line '+e.lineno+')')
+ });
+ window.addEventListener('unhandledrejection',function(e){problem(e.reason)});
+ setTimeout(function(){
+  if(!loading.classList.contains('done')&&!loading.dataset.error){
+   if(!safe && document.visibilityState==='visible')location.replace(retry.href);
+   else problem('Startup took longer than expected. Try the alternate renderer.')
+  }
+ },25000);
+})();
+</script>
 <script id="source">
+(function revision(){
 // Mesh construction. All dimensions are in metres. +X is the nose, +Y is up.
 const PI=Math.PI, T=2*PI, {sin,cos,sqrt,abs,min,max,pow,exp,atan2,hypot,floor,round}=Math;
 const mix=(a,b,t)=>a+(b-a)*t, clamp=(a,l=0,h=1)=>min(h,max(l,a)), ease=t=>(t=clamp(t))*t*(3-2*t), smooth=(a,b,t)=>ease((t-a)/(b-a)),
@@ -878,8 +910,7 @@ function pack(model,slot,quality,seed=1){
  return {V,I,rows,opaque}
 }
 function makeMesh({car,build,env,slot,q}){return pack(env==null?construct(vehicle(car),build):venue(env,q),slot,q,(car||0)+42)}
-</script>
-<script>
+// Mesh boundary
 // A shared, typed shader subset. Native WGSL or translated at startup for GLSL ES 3.
 const common=`
 fn sat(x:f32)->f32{return clamp(x,0.0,1.0);}
@@ -1239,6 +1270,62 @@ function glsl(src){
  return clean(src).replace(/fn (\w+)\(([^)]*)\)\s*->\s*(\w+)/g,(_,a,b,c)=>c+' '+a+'('+b.replace(/(\w+)\s*:\s*(\w+)/g,'$2 $1')+')')
  .replace(/var (\w+)\s*:\s*(\w+)/g,'$2 $1').replace(/vec([234])f/g,'vec$1').replace(/\bi32\b/g,'int').replace(/\bf32\b/g,'float').replace(/atan2/g,'atan')
 }
+// Compatibility renderer keeps the same meshes and animation, with one lighting pass.
+const simpleFragment=`
+var p:vec3f=vPos.xyz;
+var n:vec3f=normalize(vN.xyz);
+var v:vec3f=normalize(F[0].xyz-p);
+if(dot(v,n)<0.0){n=-n;}
+var r:vec3f=reflect(-v,n);
+var m:f32=floor(vCol.w+.5);
+var obj:f32=vPos.w;
+var env:f32=F[4].x;
+var edge:f32=0.0;
+var color:vec3f=vCol.xyz;
+var alpha:f32=1.0;
+if(abs(obj)>1.001&&hash(floor(p.xy*256.0))<abs(obj)-1.0){discard;}
+if(m==19.0){return vec4f(color,1.0);}
+if(abs(obj)>.5&&F[10].x>=0.0){
+ var dist:f32=cut(p);
+ if(dist*obj>0.0){discard;}
+ edge=1.0-smoothstep(.004,.078,abs(dist));
+}
+if(m==12.0){return vec4f(mix(vec3f(.931,.512,.294),vec3f(.163,.321,.61),sat(-v.y*1.5))*mix(1.0,.135,step(2.5,env)),1.0);}
+var lit:f32=0.42+.31*sat(n.y+.25)+.42*sat(dot(n,vec3f(.58,.63,-.49)));
+var fres:f32=1.0-sat(dot(n,v));
+var band:f32=lightBand(r.y-.156,.049,.072)+.724*lightBand(r.y-.342,.008,.027);
+band+=lightBand(length(p.xz+r.xz*(5.0-p.y)/max(.002,r.y))-4.938,.167,.234);
+var tint:vec3f=vec3f(.79,.86,1.0);
+if(env==2.0){tint=vec3f(1.0,.733,.535);}
+var gloss:f32=.075+.105*sat(r.y)+.646*band;
+var shine:vec3f=tint*gloss*(.22+fres*fres*.685+vInfo.w*.285)*(1.0-vInfo.z);
+if(m==1.0){
+ var blend:f32=smoothstep(-.11,.11,(F[7].x-.5)*6.8-p.x);
+ if(F[10].x>=0.0&&obj<0.0){blend=1.0;}
+ color=mix(pigment(F[5],p,fres),pigment(F[6],p,fres),blend);
+ shine*=1.0-roughness(mix(F[5].w,F[6].w,blend))*.81;
+ edge+=2.0*blend*(1.0-blend);
+}
+if(m==2.0){alpha=.825;shine*=.714;}
+if(m==8.0||m==16.0){color=vec3f(.024+printMask(vInfo.xy)*mix(.856,.184,step(10.0,m)));}
+if(m==9.0){color*=.34+.841*step(.39,length(fract(p.zy*53.0)-vec2f(.5)));}
+color=color*lit+shine;
+if(m==11.0){
+ var l:f32=length(p.xz);
+ var contact:f32=1.0-smoothstep(.794,1.16,length(p.xz/vec2f(2.483,1.212)));
+ color=tint*(.112+.138*exp(-.115*l*l)+.019*hash(floor(p.xz*160.0)));
+ if(env==0.0){color+=tint*lightBand(l-3.29,.014,.012);}
+ color*=1.0-.91*contact;
+ color+=F[8].xyz*.51*contact;
+}
+if(m==5.0){color=F[9].xyz*1.4;}
+if(m==6.0){color=vec3f(1.0,.084,.039);}
+if(m==7.0){color=vCol.xyz*vInfo.w;}
+if(m==13.0){color=F[8].xyz;}
+if(obj==0.0&&m!=11.0){color*=.68;}
+color+=edge*vec3f(1.0,.784,.614);
+return vec4f(mix(color,vec3f(.978,.946,.875),F[13].y),alpha);
+`;
 const floats=1024*4, F=new Float32Array(floats),attr=[3,3,4,4,1],names=['position','normal','col','param','groupIndex'],varyings=['vPos','vN','vCol','vInfo'];
 function setU(slot,...val){F.set(val,slot*4)}
 function branding(){
@@ -1248,13 +1335,13 @@ function branding(){
  c.transform(1,0,-.178,1,19,0);[...'REVISION'].forEach((v,i)=>c.fillText(v,94+119*i,115));return a
 }
 function shaders(webgpu,finish=false){
- let src=finish?post:frag;
+ let src=finish?post:safe?simpleFragment:frag;
  if(!webgpu){
   let block='#version 300 es\nprecision highp float;precision highp int;\nlayout(std140) uniform Frame {vec4 F[1024];};\n',
    vtx=block+attr.map((n,i)=>'layout(location='+i+') in '+(n===1?'float':'vec'+n)+' '+names[i]+';').join('')+varyings.map(n=>'out vec4 '+n+';').join('')+glsl(common)+
    'void main(){'+(finish?'vec4 clip=vec4(gl_VertexID==2?3.:-1.,gl_VertexID==1?3.:-1.,0.,1.);':glsl(vert))+'gl_Position=clip;}',
    pix=block+varyings.map(n=>'in vec4 '+n+';').join('')+
-   'uniform sampler2D shadows;float readShadow(vec2 uv){return texture(shadows,uv).r;}uniform sampler2D scene; uniform sampler2D labelMap;out vec4 pixel;vec4 sampleScene(vec2 uv){return texture(scene,uv);}float printMask(vec2 uv){return texture(labelMap,uv).r;}'+glsl(common+(finish?'':lightFns))+
+   'uniform sampler2D shadows;float readShadow(vec2 uv){return texture(shadows,uv).r;}uniform sampler2D scene; uniform sampler2D labelMap;out vec4 pixel;vec4 sampleScene(vec2 uv){return texture(scene,uv);}float printMask(vec2 uv){return texture(labelMap,uv).r;}'+glsl(common+(finish?'':safe?lightFns.slice(lightFns.indexOf('fn weave'),lightFns.indexOf('fn metalness')):lightFns))+
    'vec4 shade(vec2 screenUV){'+glsl(src)+'}void main(){pixel=shade(gl_FragCoord.xy*F[12].xy);}';
   return [vtx,pix]
  }
@@ -1283,7 +1370,7 @@ function webGL(canvas,notifyLoss){
  const g=canvas.getContext('webgl2',{alpha:false,antialias:false,powerPreference:'high-performance',preserveDrawingBuffer:false});
  if(!g)throw Error('WebGL 2 unavailable');
  canvas.addEventListener('webglcontextlost',e=>{e.preventDefault();notifyLoss()},{once:true});
- let progs=[false,true].map(finish=>{
+ let progs=(safe?[false]:[false,true]).map(finish=>{
   let p=g.createProgram(),src=shaders(false,finish);
   for(let j=0;j<2;j++){
    let s=g.createShader(j?g.FRAGMENT_SHADER:g.VERTEX_SHADER);g.shaderSource(s,src[j]);g.compileShader(s);
@@ -1312,7 +1399,7 @@ function webGL(canvas,notifyLoss){
  }
  g.blendFuncSeparate(g.SRC_ALPHA,g.ONE_MINUS_SRC_ALPHA,g.ZERO,g.ONE);
  function buffer(type,data){let b=g.createBuffer();g.bindBuffer(type,b);g.bufferData(type,data,g.STATIC_DRAW);return b}
- return {name:'WebGL 2',
+ return {name:safe?'WebGL 2 · Compatibility':'WebGL 2',
   upload({V,I,rows,opaque}){
    let vao=g.createVertexArray();g.bindVertexArray(vao);
    let vb=buffer(g.ARRAY_BUFFER,V),ib=buffer(g.ELEMENT_ARRAY_BUFFER,I),offset=0;
@@ -1321,16 +1408,17 @@ function webGL(canvas,notifyLoss){
   },
   release(o){g.deleteVertexArray(o.vao);g.deleteBuffer(o.vb);g.deleteBuffer(o.ib)},
   resize(w,h,k){
+   if(safe)return;
    for(let o of targets){if(!o)continue;g.deleteFramebuffer(o.fb);g.deleteRenderbuffer(o.rb);g.deleteTexture(o.tex)}
    let dim=[4,512,832,1280][cfg.quality];targets=[target(round(w*k),round(h*k)),target(w,h),null,target(dim,dim)];shadowDirty=true
   },
   draw(list){
    list.forEach(visibleRanges);
-   for(let pass of passOrder()){
+   for(let pass of safe?[1]:passOrder()){
     let o=targets[pass],w=o?.w||canvas.width,h=o?.h||canvas.height;
     g.bindFramebuffer(g.FRAMEBUFFER,o?.fb||null);g.viewport(0,0,w,h);
-    g.activeTexture(g.TEXTURE2);g.bindTexture(g.TEXTURE_2D,pass===3?logo:targets[3].tex);g.activeTexture(g.TEXTURE0);
-    g.bindTexture(g.TEXTURE_2D,pass===1||pass===2?targets[pass-1].tex:logo);
+    g.activeTexture(g.TEXTURE2);g.bindTexture(g.TEXTURE_2D,safe||pass===3?logo:targets[3].tex);g.activeTexture(g.TEXTURE0);
+    g.bindTexture(g.TEXTURE_2D,!safe&&(pass===1||pass===2)?targets[pass-1].tex:logo);
     g.useProgram(progs[+(pass===2)]);
     F[15]=pass===3?2:+(pass===0);F[48]=1/w;F[49]=1/h;
     g.bufferSubData(g.UNIFORM_BUFFER,0,F);
@@ -1368,12 +1456,16 @@ async function webGPU(canvas,notifyLoss){
  const logo=g.createTexture({size:[brand.width,brand.height],format:'rgba8unorm',usage:T.TEXTURE_BINDING|T.COPY_DST|T.RENDER_ATTACHMENT});
  g.queue.copyExternalImageToTexture({source:brand},{texture:logo},[brand.width,brand.height]);
  let err=await g.popErrorScope();if(err)throw Error(err.message);
- let ctx=canvas.getContext('webgpu');ctx.configure({device:g,format:fmt,alphaMode:'opaque'});
+ // Bind the shared canvas only after the startup deadline check.
+ let ctx;
+ function attach(){
+  ctx=canvas.getContext('webgpu');ctx.configure({device:g,format:fmt,alphaMode:'opaque'})
+ }
  g.lost.then(info=>{if(info.reason!=='destroyed')notifyLoss()});g.onuncapturederror=e=>{console.warn(e.error.message);notifyLoss()};
  function buffer(data,mode){let b=g.createBuffer({size:data.byteLength,usage:mode|B.COPY_DST});g.queue.writeBuffer(b,0,data);return b}
  function target(w,h){let color=g.createTexture({size:[w,h],format:'rgba8unorm',usage:T.TEXTURE_BINDING|T.RENDER_ATTACHMENT}),depth=g.createTexture({size:[w,h],format:'depth24plus',usage:T.RENDER_ATTACHMENT});return {w,h,color,depth}}
  let targets=[],bindings=[];
- return {name:'WebGPU',
+ return {name:'WebGPU',attach,cancel:()=>g.destroy(),
   upload({V,I,rows,opaque}){return {vb:buffer(V,B.VERTEX),ib:buffer(I,B.INDEX),rows,opaque,total:I.length}},
   release(o){o.vb.destroy();o.ib.destroy()},
   resize(w,h,k){
@@ -1413,23 +1505,45 @@ function passOrder(){
  return rebuild&&cfg.quality>0?[3,0,1,2]:[0,1,2]
 }
 let canvas=$('screen'),render,worker,jobID=0,jobs=new Map(),failed=false;
+const safe=query.get('safe')==='1';
+const meshText=document.currentScript.textContent.split('// Mesh boundary')[0].split('(function revision(){')[1];
+const report=msg=>{$('message').textContent=msg};
+const breathe=()=>new Promise(resolve=>setTimeout(resolve,16));
+function runLocal(job){
+ setTimeout(()=>{try{job.resolve(makeMesh(job.payload))}catch(err){job.reject(err)}},0)
+}
+function stopWorker(){
+ const old=worker;worker=null;
+ if(old){old.onmessage=old.onerror=old.onmessageerror=null;old.terminate()}
+ for(const job of jobs.values()){clearTimeout(job.timer);runLocal(job)}
+ jobs.clear()
+}
 function useWorker(){
+ if(safe||!window.Worker)return;
  try{
-  const url=URL.createObjectURL(new Blob([$('source').textContent,
+  const url=URL.createObjectURL(new Blob([meshText,
    '\nonmessage=e=>{let {id,payload}=e.data;try{let data=makeMesh(payload);postMessage({id,data},[data.V.buffer,data.I.buffer])}catch(err){postMessage({id,error:String(err)})}}'
   ],{type:'application/javascript'}));
-  worker=new Worker(url);URL.revokeObjectURL(url);
-  worker.onmessage=({data:{id,data,error}})=>{let job=jobs.get(id);jobs.delete(id);if(job)error?job.reject(Error(error)):job.resolve(data)};
-  worker.onerror=()=>{worker.terminate();worker=null;for(let job of jobs.values())try{job.resolve(makeMesh(job.payload))}catch(e){job.reject(e)} jobs.clear()}
- }catch{worker=null}
+  try{worker=new Worker(url)}finally{URL.revokeObjectURL(url)}
+  worker.onmessage=({data:{id,data,error}})=>{
+   const job=jobs.get(id);if(!job)return;
+   clearTimeout(job.timer);jobs.delete(id);
+   if(error)runLocal(job);else job.resolve(data)
+  };
+  worker.onerror=e=>{e.preventDefault();stopWorker()};
+  worker.onmessageerror=stopWorker
+ }catch{stopWorker()}
 }
-async function requestMesh(payload){
+function buildMesh(payload){
  payload.q=cfg.quality;
- const data=await new Promise((resolve,reject)=>{
-  if(!worker){try{resolve(makeMesh(payload))}catch(e){reject(e)}return}
-  const id=++jobID;jobs.set(id,{payload,resolve,reject});worker.postMessage({id,payload})
- });return render.upload(data)
+ return new Promise((resolve,reject)=>{
+  const job={payload,resolve,reject};
+  if(!worker){runLocal(job);return}
+  const id=++jobID;job.timer=setTimeout(stopWorker,6500);jobs.set(id,job);
+  try{worker.postMessage({id,payload})}catch{stopWorker()}
+ })
 }
+async function requestMesh(payload){return render.upload(await buildMesh(payload))}
 const palettes=[0xee4321,0xce1026,0xff971b,0xfad04c,0x84b91d,0x067962,0x10aab3,0x195ed4,0x212d67,0x8032bc,0xb92869,0xc0a583,0xd0d6df,0xf2f0ea,0x525966,0x171b22],
  paintNames=['Flame orange','Candy red','Solar amber','Racing yellow','Lime','Alpine green','Lagoon','Cobalt blue','Midnight','Amethyst','Mulberry','Champagne','Liquid silver','Ice white','Graphite','Obsidian'],
  places=['Exhibition hall','Performance garage','Sunset meet','Night meet'],
@@ -1444,6 +1558,8 @@ const palettes=[0xee4321,0xce1026,0xff971b,0xfad04c,0x84b91d,0x067962,0x10aab3,0
 let cycleScale=1,plannedSeconds=0;
 const defaults={seconds:0,pace:1,parts:3,rate:1,autoCars:true,autoParts:true,env:0,frequency:3,idle:10,quality:1,adaptive:true,cam:0,paint:-1,finish:-1,style:-1,look:-1,light:0,enabled:indexKeys,fx:true,motor:true,room:true,volume:.46,hide:8,blur:true,...Object.fromEntries(timing.map((k,i)=>[k,tempos[1][i]]))};
 let cfg={...defaults};try{cfg={...cfg,...JSON.parse(localStorage.getItem('revision.settings.v1')||'{}')}}catch{}
+if(!Array.isArray(cfg.enabled)||!Number.isInteger(cfg.env)||!places[cfg.env]||!Number.isInteger(cfg.quality)||cfg.quality<0||cfg.quality>3)cfg={...defaults};
+if(safe){cfg.quality=0;cfg.adaptive=true;cfg.blur=false}
 function save(){try{localStorage.setItem('revision.settings.v1',JSON.stringify(cfg))}catch{}}
 const rateFactor=k=>k==='brakes'?1.42:k==='wheel'?1.23:['accent','stance'].includes(k)?.56:k==='paint'?.85:1;
 const supported=(c,k)=>!(k==='exhaust'&&c.ev);
@@ -1530,7 +1646,7 @@ function begin(task){
  if(task.kind==='morph')sound('air');
  if(task.kind==='reveal'||task.kind==='morph')opening=false;
  if(task.kind==='reveal')phase.start=oldView?.[0]??-.83;
- updateHUD();preload()
+ updateHUD();if(!firstFrame)preload()
 }
 function advance(){
  if(!nextReady)return;
@@ -1561,7 +1677,7 @@ function nextCar(back=false){
 function refreshQueue(){
  if(!live||phase.kind==='morph')return;
  if(nextReady?.kind==='morph')carBag.push(nextReady.id);
- plan(opening&&phase.kind==='intro',true);override=null;updateHUD();preload()
+ plan(opening&&phase.kind==='intro',true);override=null;updateHUD();if(!firstFrame)preload()
 }
 async function changeRoom(id,auto=false){
  if(!render||!room)return;
@@ -1731,12 +1847,16 @@ function paintFrame(dt){
  $('played').style.transform='scaleX('+t+')';
  if(morph&&t>.5&&!phase.named){phase.named=true;updateHUD()}
  if(kind==='swap')audioStep(u);
- if(firstFrame){firstFrame=false;window.ready=true;requestAnimationFrame(()=>{$('loading').classList.add('done');wake()})}
+ if(firstFrame){
+  firstFrame=false;
+  $('loading').classList.add('done');wake();
+  setTimeout(()=>{if(!nextReady&&!priming&&!failed)preload()},180);
+ }
 }
-let adaptiveScale=1,manualFrames=0,prevEffective=0;
+let adaptiveScale=safe?.84:.68,manualFrames=0,prevEffective=0;
 function resize(){
  if(!render)return;
- let size=innerWidth*innerHeight||1,pixels=[720000,1190000,2120000,3610000][cfg.quality];
+ let size=innerWidth*innerHeight||1,pixels=(safe?[430000,690000,1150000,1600000]:[720000,1190000,2120000,3610000])[cfg.quality];
  scale=min(devicePixelRatio*(cfg.quality===3?1.3:1),sqrt(pixels/size))*adaptiveScale;
  let w=max(8,round(innerWidth*scale)),h=max(8,round(innerHeight*scale));
  if(canvas.width!==w||canvas.height!==h||prevEffective!==cfg.quality+1){
@@ -1744,7 +1864,8 @@ function resize(){
   render.resize(w,h,[.255,.39,.534,.642][cfg.quality]);lastResize=performance.now()
  }
 }
-function tick(now){
+function tick(now){try{advanceFrame(now)}catch(e){fail(e)}}
+function advanceFrame(now){
  if(failed)return;
  let dt=lastTime?min(.5,(now-lastTime)/1e3):0;lastTime=now;
  if(!paused||transition||manual||manualFrames>0||firstFrame){
@@ -1759,9 +1880,9 @@ function tick(now){
   if(manualFrames>0)manualFrames--;
   if(cfg.adaptive&&!paused&&dt&&now-lastResize>2300){
    periods.push(dt);
-   if(periods.length>37){
-    let frame=periods.sort((a,b)=>a-b)[17];periods.length=0;
-    let next=clamp(adaptiveScale+(frame>.046?-.104:frame<.023?.044:0),.574,1);
+   if(periods.length>15){
+    let frame=periods.sort((a,b)=>a-b)[7];periods.length=0;
+    let next=clamp(adaptiveScale+(frame>.046?-.104:frame<.032?.095:0),.574,1);
     if(abs(adaptiveScale-next)>.02){adaptiveScale=next;resize()}
    }
   }
@@ -1769,22 +1890,51 @@ function tick(now){
  requestAnimationFrame(tick)
 }
 function fail(e){
- if(failed)return;failed=true;console.error(e);
- $('loading').classList.remove('done');$('message').textContent='Unable to start the exhibition. '+e.message;
+ if(failed)return;
+ failed=true;console.error(e);
+ const loader=$('loading');
+ if(!safe&&firstFrame&&render){
+  location.replace($('retry').href);return
+ }
+ loader.dataset.error='1';loader.classList.remove('done');
+ report((firstFrame?'Startup stopped during '+$('message').textContent:'Playback stopped')+' · '+String(e?.message||e).slice(0,260));
  $('retry').hidden=false
+}
+async function chooseRenderer(){
+ const onLoss=()=>{
+  if(failed)return;
+  if(safe){fail(Error('Chrome lost its graphics context. Close other graphics-heavy tabs and reload.'));return}
+  failed=true;location.replace($('retry').href)
+ };
+ if(!safe&&navigator.gpu&&query.get('renderer')!=='gl'){
+  report('Starting WebGPU');
+  let timer,active=true;
+  try{
+   const engine=await Promise.race([
+    webGPU(canvas,()=>{if(active)onLoss()}).then(g=>{if(!active)g.cancel();return g}),
+    new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('WebGPU startup timed out')),4500)})
+   ]);engine.attach();return engine
+  }catch(e){
+   active=false;console.warn('Using WebGL 2',e.message)
+  }finally{clearTimeout(timer)}
+ }
+ report(safe?'Starting lightweight WebGL 2':'Starting WebGL 2');
+ await breathe();
+ return webGL(canvas,onLoss)
 }
 async function start(){
  try{
   useWorker();
-  const lost=()=>{if(!failed){let u=new URL(location.href);if(u.searchParams.get('renderer')!=='gl'){u.searchParams.set('renderer','gl');location.replace(u)}else fail(Error('The graphics context was lost. Reload to retry.'))}};
-  if(navigator.gpu&&query.get('renderer')!=='gl'){
-   try{render=await webGPU(canvas,lost)}catch(e){console.warn('Using WebGL 2',e.message)}
-  }
-  if(!render)render=webGL(canvas,lost);
-  $('renderer').textContent=render.name;resize();
   const c=vehicle(0),v=fresh(c);sceneID=cfg.env;
-  const [gpu,space]=await Promise.all([requestMesh({car:0,build:v,slot:0}),requestMesh({env:sceneID,slot:128})]);
-  live={c,v,slot:0,gpu};room=space;plan(true);begin(makeStep('intro'));populateCar();
+  const pending=chooseRenderer();
+  const shapes=Promise.all([buildMesh({car:0,build:v,slot:0}),buildMesh({env:sceneID,slot:128})]);
+  const [engine,[body,space]]=await Promise.all([pending.then(g=>{report('Building the Akari GT and venue');return g}),shapes]);
+  render=engine;
+  $('renderer').textContent=render.name;
+  report('Drawing the first frame · '+render.name);await breathe();
+  resize();
+  live={c,v,slot:0,gpu:render.upload(body)};room=render.upload(space);
+  plan(true);begin(makeStep('intro'));populateCar();
   requestAnimationFrame(tick)
  }catch(e){fail(e)}
 }
@@ -2001,7 +2151,6 @@ document.addEventListener('keydown',e=>{
  if(a){e.preventDefault();if(!e.repeat)a()}
 });
 document.addEventListener('focusin',e=>{if(e.target.matches('button'))wake()});
-$('retry').onclick=()=>{let u=new URL(location.href);u.searchParams.set('renderer','gl');location.replace(u)};
 // Synthesized audio is created only after an explicit gesture.
 let audio,master,roomBus,motorBus,fxBus,enabled=false,noiseBuffer,music=new Audio(),musicURL='';
 music.loop=true;
@@ -2068,4 +2217,5 @@ function clearMusic(){
 $('removeMusic').onclick=clearMusic;
 $('file').onchange=()=>{let f=$('file').files[0];if(!f)return;clearMusic();music.src=musicURL=URL.createObjectURL(f);$('trackName').textContent=f.name;$('removeMusic').hidden=false;enableSound(true)};
 populate();enableSound(false);start();
+})();
 </script></body></html>
